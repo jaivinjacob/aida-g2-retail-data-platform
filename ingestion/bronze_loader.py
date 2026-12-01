@@ -1,44 +1,85 @@
 import os
-import io
 import sys
 import json
+import time
 import logging
+import requests
 from pathlib import Path
-from datetime import datetime, timedelta
-from dotenv import load_dotenv
-from databricks.sdk import WorkspaceClient
+from datetime import datetime
+from dotenv import load_dotenv, find_dotenv
 from databricks import sql
 
-# Load credentials from .env
-load_dotenv()
+# Resolve project root so imports and paths work from root or ingestion/
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from ingestion.simulator import OlistAPISimulator
+
+# Load environment variables
+env_path = find_dotenv(usecwd=True) or str(PROJECT_ROOT / ".env")
+load_dotenv(env_path, override=True)
 
 # Configure Logging (Console + File)
-Path("logs").mkdir(exist_ok=True)
+log_dir = PROJECT_ROOT / "logs"
+log_dir.mkdir(exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
     handlers=[
-        logging.FileHandler("logs/ingestion.log"),
-        logging.StreamHandler(sys.stdout)
-    ]
+        logging.FileHandler(log_dir / "ingestion.log"),
+        logging.StreamHandler(sys.stdout),
+    ],
+    force=True,
 )
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("bronze_loader")
 
 CATALOG = "olist_dev"
 SCHEMA = "bronze"
 VOLUME_PATH = f"/Volumes/{CATALOG}/{SCHEMA}/raw_landing"
 
+BASELINE_START = "2016-09-04"
+BASELINE_END = "2017-12-31"
 
-def get_sql_connection():
+
+def get_databricks_config() -> tuple[str, str, str]:
+    required_vars = ["DATABRICKS_HOST", "DATABRICKS_HTTP_PATH", "DATABRICKS_TOKEN"]
+    missing = [v for v in required_vars if not os.getenv(v)]
+    if missing:
+        raise EnvironmentError(f"Missing required environment variables: {missing}")
+
+    host = os.environ["DATABRICKS_HOST"].strip().rstrip("/")
+    http_path = os.environ["DATABRICKS_HTTP_PATH"].strip()
+    token = os.environ["DATABRICKS_TOKEN"].strip()
+    return host, http_path, token
+
+
+def get_sql_connection(host: str, http_path: str, token: str):
     return sql.connect(
-        server_hostname=os.environ["DATABRICKS_HOST"].replace("https://", ""),
-        http_path=os.environ["DATABRICKS_HTTP_PATH"],
-        access_token=os.environ["DATABRICKS_TOKEN"]
+        server_hostname=host.replace("https://", ""),
+        http_path=http_path,
+        access_token=token,
+        _socket_timeout=120,
+        retry_stop_after_attempts_count=2,
     )
 
 
+def upload_ndjson_direct(records: list[dict], file_name: str, host: str, token: str) -> str:
+    """Uploads records as NDJSON (1 JSON object per line) via Databricks Files REST API."""
+    target_volume_file = f"{VOLUME_PATH}/{file_name}"
+    url = f"{host}/api/2.0/fs/files{target_volume_file}"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    ndjson_bytes = "\n".join(json.dumps(rec, default=str) for rec in records).encode("utf-8")
+    resp = requests.put(url, headers=headers, data=ndjson_bytes, params={"overwrite": "true"}, timeout=120)
+    resp.raise_for_status()
+
+    logger.info(f"Uploaded {len(records)} NDJSON records -> {target_volume_file}")
+    return target_volume_file
+
+
 def initialize_bronze_tables(cursor):
-    """Creates the watermark control table and raw Bronze Delta table if they don't exist."""
+    """Creates the watermark control table and all Bronze Delta tables if they don't exist."""
     cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS {CATALOG}.{SCHEMA}.ingestion_watermark (
             pipeline_name STRING,
@@ -57,13 +98,57 @@ def initialize_bronze_tables(cursor):
         ) USING DELTA
     """)
 
+    for table_name in ("products_raw", "sellers_raw", "geolocation_raw"):
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS {CATALOG}.{SCHEMA}.{table_name} (
+                ingested_at TIMESTAMP,
+                raw_payload STRING
+            ) USING DELTA
+        """)
 
-def get_next_batch_window(cursor, default_start="2016-09-04", initial_end="2017-12-31"):
-    """
-    Determines whether to run Initial Load or Incremental Load based on watermark.
-    - If no watermark exists: loads initial baseline up to initial_end.
-    - If watermark exists: loads the next 7 days (incremental batch).
-    """
+
+def load_static_catalog_reference(cursor, simulator: OlistAPISimulator, host: str, token: str):
+    """Loads static reference tables (products, sellers, geolocation) if not already loaded."""
+    cursor.execute(f"""
+        SELECT COUNT(*)
+        FROM {CATALOG}.{SCHEMA}.ingestion_watermark
+        WHERE pipeline_name = 'olist_catalog_reference'
+    """)
+    if cursor.fetchone()[0] > 0:
+        logger.info("Static catalog reference tables already loaded. Skipping.")
+        return
+
+    logger.info("Loading static catalog reference tables (products, sellers, geolocation)...")
+    catalog_data = simulator.get_catalog_reference()
+    total_ref_records = 0
+
+    for entity_name, records in catalog_data.items():
+        if not records:
+            continue
+
+        table_name = f"{entity_name}_raw"
+        volume_file = upload_ndjson_direct(records, f"{entity_name}_reference.jsonl", host, token)
+
+        cursor.execute(f"TRUNCATE TABLE {CATALOG}.{SCHEMA}.{table_name}")
+        cursor.execute(f"""
+            INSERT INTO {CATALOG}.{SCHEMA}.{table_name}
+            SELECT
+                CURRENT_TIMESTAMP() AS ingested_at,
+                to_json(struct(*)) AS raw_payload
+            FROM read_files('{volume_file}', format => 'json')
+        """)
+        total_ref_records += len(records)
+        logger.info(f"Loaded {len(records)} rows into {CATALOG}.{SCHEMA}.{table_name}")
+
+    cursor.execute(f"""
+        INSERT INTO {CATALOG}.{SCHEMA}.ingestion_watermark
+        VALUES ('olist_catalog_reference', CURRENT_DATE(), {total_ref_records}, CURRENT_TIMESTAMP())
+    """)
+    logger.info("Static catalog reference load complete.")
+
+
+def load_baseline_orders(cursor, simulator: OlistAPISimulator, host: str, token: str):
+    """Loads the historical baseline orders (2016-09-04 to 2017-12-31) if not already loaded."""
     cursor.execute(f"""
         SELECT MAX(last_processed_date)
         FROM {CATALOG}.{SCHEMA}.ingestion_watermark
@@ -72,91 +157,66 @@ def get_next_batch_window(cursor, default_start="2016-09-04", initial_end="2017-
     row = cursor.fetchone()
     last_date = row[0] if row and row[0] else None
 
-    if last_date is None:
-        logger.info(f"No watermark found. Running INITIAL LOAD ({default_start} to {initial_end}).")
-        start_dt = datetime.strptime(default_start, "%Y-%m-%d").date()
-        end_dt = datetime.strptime(initial_end, "%Y-%m-%d").date()
-        window_days = (end_dt - start_dt).days + 1
-        return str(start_dt), window_days, str(end_dt)
-    else:
-        next_start = last_date + timedelta(days=1)
-        window_days = 7  # Incremental weekly batch
-        next_end = next_start + timedelta(days=window_days - 1)
-        logger.info(f"Watermark found ({last_date}). Running INCREMENTAL LOAD ({next_start} to {next_end}).")
-        return str(next_start), window_days, str(next_end)
+    if last_date is not None and str(last_date) >= BASELINE_END:
+        logger.info(f"Baseline orders already loaded up to {last_date}. Skipping.")
+        return
 
+    start_dt = datetime.strptime(BASELINE_START, "%Y-%m-%d").date()
+    end_dt = datetime.strptime(BASELINE_END, "%Y-%m-%d").date()
+    window_days = (end_dt - start_dt).days + 1
 
-def upload_json_to_volume(records: list[dict], batch_label: str) -> str:
-    """Uploads serialized JSON records directly to Databricks Unity Catalog Volume."""
-    w = WorkspaceClient()
-    file_name = f"orders_batch_{batch_label}.json"
-    target_volume_file = f"{VOLUME_PATH}/{file_name}"
+    logger.info(f"Extracting baseline orders from {BASELINE_START} to {BASELINE_END} ({window_days} days)...")
+    records = simulator.get_orders_batch(target_date=BASELINE_START, window_days=window_days)
 
-    json_bytes = json.dumps(records, default=str).encode("utf-8")
-    w.files.upload(target_volume_file, io.BytesIO(json_bytes), overwrite=True)
-    logger.info(f"Uploaded {len(records)} records to {target_volume_file}")
-    return target_volume_file
+    if not records:
+        logger.warning(f"No orders found between {BASELINE_START} and {BASELINE_END}.")
+        return
 
+    file_name = f"orders_batch_{BASELINE_START}_to_{BASELINE_END}.jsonl"
+    volume_file = upload_ndjson_direct(records, file_name, host, token)
 
-def load_volume_to_bronze(cursor, volume_file_path: str, batch_end_date: str):
-    """Reads staged JSON from Volume into Bronze Delta table and updates watermark."""
-    # read_files() natively parses JSON arrays/lines from Unity Catalog Volumes
+    logger.info(f"Merging {len(records)} orders into {CATALOG}.{SCHEMA}.orders_raw_json...")
     cursor.execute(f"""
         MERGE INTO {CATALOG}.{SCHEMA}.orders_raw_json AS target
         USING (
             SELECT
                 order_id,
-                CAST('{batch_end_date}' AS DATE) AS batch_date,
+                CAST('{BASELINE_END}' AS DATE) AS batch_date,
                 CURRENT_TIMESTAMP() AS ingested_at,
                 to_json(struct(*)) AS raw_payload
-            FROM read_files('{volume_file_path}', format => 'json')
+            FROM read_files('{volume_file}', format => 'json')
         ) AS source
         ON target.order_id = source.order_id
         WHEN NOT MATCHED THEN INSERT *
     """)
 
-    # Count records in the staged file for watermark logging
-    cursor.execute(f"SELECT COUNT(*) FROM read_files('{volume_file_path}', format => 'json')")
-    count = cursor.fetchone()[0]
-
     cursor.execute(f"""
         INSERT INTO {CATALOG}.{SCHEMA}.ingestion_watermark
-        VALUES ('olist_orders_api', CAST('{batch_end_date}' AS DATE), {count}, CURRENT_TIMESTAMP())
+        VALUES ('olist_orders_api', CAST('{BASELINE_END}' AS DATE), {len(records)}, CURRENT_TIMESTAMP())
     """)
-    logger.info(f"Merged {count} records into {CATALOG}.{SCHEMA}.orders_raw_json and updated watermark to {batch_end_date}.")
+    logger.info(f"Baseline load complete: {len(records)} orders loaded (watermark -> {BASELINE_END}).")
 
 
-def run_pipeline(simulator):
+def run_pipeline():
+    t0 = time.time()
+    host, http_path, token = get_databricks_config()
+
+    logger.info("Initializing OlistAPISimulator...")
+    simulator = OlistAPISimulator(data_dir=PROJECT_ROOT / "olist_dataset")
+
     try:
-        with get_sql_connection() as conn:
+        with get_sql_connection(host, http_path, token) as conn:
             with conn.cursor() as cursor:
                 initialize_bronze_tables(cursor)
-                start_date, window_days, end_date = get_next_batch_window(cursor)
+                load_static_catalog_reference(cursor, simulator, host, token)
+                load_baseline_orders(cursor, simulator, host, token)
 
-                # Fetch batch from your OlistAPISimulator (or future synthetic generator)
-                records = simulator.get_orders_batch(target_date=start_date, window_days=window_days)
-
-                if not records:
-                    logger.warning(f"No orders found between {start_date} and {end_date}. Advancing watermark.")
-                    cursor.execute(f"""
-                        INSERT INTO {CATALOG}.{SCHEMA}.ingestion_watermark
-                        VALUES ('olist_orders_api', CAST('{end_date}' AS DATE), 0, CURRENT_TIMESTAMP())
-                    """)
-                    return
-
-                volume_file = upload_json_to_volume(records, batch_label=f"{start_date}_to_{end_date}")
-                load_volume_to_bronze(cursor, volume_file, batch_end_date=end_date)
+        logger.info(f"Bronze baseline ingestion finished in {time.time() - t0:.1f}s.")
 
     except Exception as e:
-        logger.error(f"Pipeline execution failed: {e}", exc_info=True)
+        logger.error(f"Bronze ingestion failed: {e}", exc_info=True)
         sys.exit(1)
 
 
 if __name__ == "__main__":
-    try:
-        from ingestion.simulator import OlistAPISimulator
-    except ImportError:
-        from simulator import OlistAPISimulator
-
-    sim = OlistAPISimulator()
-    run_pipeline(sim)
+    run_pipeline()
